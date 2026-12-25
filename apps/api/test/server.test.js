@@ -1,0 +1,61 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const os = require('node:os');
+const path = require('node:path');
+const fs = require('node:fs');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
+const { setTimeout: delay } = require('node:timers/promises');
+
+test('HTTP API supports pantry, shopping, recipes and imports', async t => {
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sunday-grocery-'));
+  const server = spawn(process.execPath, [path.resolve(__dirname, '../server.js')], { env: {...process.env, PORT:'0', DATA_DIR:dataDir}, stdio:['ignore','pipe','pipe'] });
+  let output = '';
+  server.stdout.on('data', chunk => { output += chunk; });
+  server.stderr.on('data', chunk => { output += chunk; });
+  t.after(async () => { if (server.exitCode === null) { const exited = once(server, 'exit'); server.kill(); await exited; } fs.rmSync(dataDir, {recursive:true, force:true}); });
+  let port;
+  for (let attempt=0;attempt<100 && !port;attempt++) {
+    const match = output.match(/localhost:(\d+)/);
+    if (match) port = match[1];
+    else await delay(50);
+  }
+  assert.ok(port, `server did not start: ${output}`);
+  const base = `http://127.0.0.1:${port}`;
+  const get = async route => { const response = await fetch(`${base}${route}`); return {status:response.status, body:await response.json()}; };
+  const post = async (route, body) => { const response = await fetch(`${base}${route}`, {method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)}); return {status:response.status, body:await response.json()}; };
+
+  assert.equal((await get('/api/health')).body.status, 'ok');
+  const initial = await get('/api/list/current');
+  assert.equal(initial.status, 200);
+  assert.equal(initial.body.entries.length, 3);
+  const newList=await post('/api/list',{title:'A new little shop'});
+  assert.equal(newList.status,201);
+  assert.equal((await get('/api/list/current')).body.id,newList.body.id);
+  const freshEntry=await post('/api/list/current/add',{customText:'New-list item'});
+  assert.equal(freshEntry.status,201);
+  assert.equal(freshEntry.body.customText,'New-list item');
+  const item = await post('/api/inventory/items',{name:'Test citrus',defaultUnit:'PIECE',category:'Produce',targetQty:2});
+  assert.equal(item.status,201);
+  const lot = await post('/api/inventory/lots',{itemId:item.body.id,qty:4,price:24,store:'Test market'});
+  assert.equal(lot.status,201);
+  const stock = await post('/api/inventory/consume',{lotId:lot.body.id,qty:1});
+  assert.equal(stock.body.consumedQty,1);
+  const priceHistory = await get(`/api/prices/item/${item.body.id}/history`);
+  assert.equal(priceHistory.body[0].price,24);
+  const entry = await post('/api/list/current/add',{itemId:item.body.id,qty:2,source:'manual'});
+  assert.equal(entry.status,201);
+  assert.equal((await fetch(`${base}/api/list/entry/${entry.body.id}/check`,{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({checked:true})})).status,200);
+  assert.equal((await get('/api/list/current')).body.entries.find(e=>e.id===entry.body.id).checked,true);
+  const recipe=await get('/api/recipes');
+  assert.equal(recipe.body.length,3);
+  assert.equal((await post(`/api/recipes/${recipe.body[0].id}/add-to-list`,{})).status,201);
+  assert.ok((await get('/api/suggestions')).body.length>0);
+  assert.equal((await post('/api/households/invite',{email:'not-email'})).status,400);
+  assert.equal((await post('/api/import/receipt/demo',{store:'Test market'})).body.imported,3);
+  assert.equal((await get('/api/inventory/overview')).body.summary.itemCount,10);
+  const home=await fetch(`${base}/`);
+  assert.equal(home.status,200);
+  assert.match(await home.text(),/little more/);
+  assert.match(await (await fetch(`${base}/app.js`)).text(),/async function refresh/);
+});
